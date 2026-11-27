@@ -112,3 +112,65 @@ func TestApplySRTOverrideTags(t *testing.T) {
 	applySRTOverrideTags(sa, tags(`{\a2}`))
 	assert.Equal(t, byte(2), sa.SRTPosition)
 }
+
+func TestSSASetOverrideTag(t *testing.T) {
+	for _, v := range []struct {
+		expected string
+		name     string
+		effect   string
+		args     string
+	}{
+		{
+			name:     "replace keeps the other tags and the text",
+			effect:   `{\pos(1,2)\an8}Hello {\i1}world`,
+			args:     "(3,4)",
+			expected: `{\pos(3,4)\an8}Hello {\i1}world`,
+		},
+		{
+			name:     "replace the first, drop the others",
+			effect:   `{\pos(1,2)}a{\pos(3,4)}b`,
+			args:     "(5,6)",
+			expected: `{\pos(5,6)}ab`,
+		},
+		{
+			name:     "remove",
+			effect:   `{\pos(1,2)\an8}Hello`,
+			args:     "",
+			expected: `{\an8}Hello`,
+		},
+		{
+			name:     "remove drops an empty block",
+			effect:   `{\pos(1,2)}Hello`,
+			args:     "",
+			expected: `Hello`,
+		},
+		{
+			name:     "remove a missing tag keeps the effect as it is",
+			effect:   `{\an8}Hello`,
+			args:     "",
+			expected: `{\an8}Hello`,
+		},
+		{
+			name:     "add to the first block",
+			effect:   `{\an8}Hello {\i1}world`,
+			args:     "(1,2)",
+			expected: `{\pos(1,2)\an8}Hello {\i1}world`,
+		},
+		{
+			name:     "add to a text without block",
+			effect:   "Hello",
+			args:     "(1,2)",
+			expected: `{\pos(1,2)}Hello`,
+		},
+		{
+			name:     "add to an empty effect",
+			effect:   "",
+			args:     "(1,2)",
+			expected: `{\pos(1,2)}`,
+		},
+	} {
+		t.Run(v.name, func(t *testing.T) {
+			assert.Equal(t, v.expected, ssaSetOverrideTag(v.effect, "pos", v.args))
+		})
+	}
+}

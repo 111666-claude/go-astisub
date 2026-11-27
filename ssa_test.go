@@ -163,3 +163,93 @@ Dialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,Hello {\i1}world{\i0}!`)))
 	assert.NoError(t, s.WriteToSSA(w))
 	assert.Contains(t, w.String(), `,Hello {\i1}world{\i0}!`)
 }
+
+func TestSSAPositionAndMovement(t *testing.T) {
+	// Open
+	s, err := astisub.ReadFromSSA(bytes.NewReader([]byte(`[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\move(0,0,10,0,0,1000)\an5}Follow {\i1}me
+Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,{\pos(100,200)}Static
+Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\move(0,0,10,0)}Full time
+Dialogue: 0,0:00:06.00,0:00:08.00,Default,,0,0,0,,No position`)))
+	assert.NoError(t, err)
+	assert.Len(t, s.Items, 4)
+
+	// Explicit time window: 0 -> 10 pixels over 0 -> 1000ms
+	var sa = s.Items[0].Lines[0].Items[0].InlineStyle
+	m, err := sa.SSAMovement()
+	assert.NoError(t, err)
+	assert.Equal(t, &astisub.SSAMovement{EndX: 10, EndAt: time.Second}, m)
+	p, err := sa.SSAPosition()
+	assert.NoError(t, err)
+	assert.Nil(t, p)
+	for _, v := range []struct {
+		at   time.Duration
+		x, y float64
+	}{
+		{at: 0, x: 0, y: 0},                        // before the window
+		{at: 500 * time.Millisecond, x: 5, y: 0},   // linear within the window
+		{at: time.Second, x: 10, y: 0},             // end of the window
+		{at: 1500 * time.Millisecond, x: 10, y: 0}, // after the window
+	} {
+		x, y, err := sa.SSAPositionAt(v.at, 2*time.Second)
+		assert.NoError(t, err)
+		assert.Equal(t, v.x, x)
+		assert.Equal(t, v.y, y)
+	}
+
+	// Static position
+	sa = s.Items[1].Lines[0].Items[0].InlineStyle
+	p, err = sa.SSAPosition()
+	assert.NoError(t, err)
+	assert.Equal(t, &astisub.SSAPosition{X: 100, Y: 200}, p)
+	m, err = sa.SSAMovement()
+	assert.NoError(t, err)
+	assert.Nil(t, m)
+	x, y, err := sa.SSAPositionAt(time.Second, 2*time.Second)
+	assert.NoError(t, err)
+	assert.Equal(t, 100.0, x)
+	assert.Equal(t, 200.0, y)
+
+	// Movement without explicit time window spans the whole item
+	sa = s.Items[2].Lines[0].Items[0].InlineStyle
+	m, err = sa.SSAMovement()
+	assert.NoError(t, err)
+	assert.Equal(t, &astisub.SSAMovement{EndX: 10}, m)
+	x, _, err = sa.SSAPositionAt(time.Second, 2*time.Second)
+	assert.NoError(t, err)
+	assert.Equal(t, 5.0, x)
+
+	// Invalid parameters
+	_, _, err = sa.SSAPositionAt(-time.Millisecond, 2*time.Second)
+	assert.EqualError(t, err, "astisub: local time -1ms is negative")
+	_, _, err = sa.SSAPositionAt(time.Second, 0)
+	assert.EqualError(t, err, "astisub: a positive item duration is needed to locate a movement without explicit time window, got 0s")
+	_, _, err = s.Items[3].Lines[0].Items[0].InlineStyle.SSAPositionAt(time.Second, 2*time.Second)
+	assert.EqualError(t, err, "astisub: the SSA effect carries neither a \\pos nor a \\move tag")
+
+	// Update the trajectory and add a position, keeping the other tags and the text
+	sa = s.Items[0].Lines[0].Items[0].InlineStyle
+	sa.SetSSAMovement(&astisub.SSAMovement{StartX: 1, StartY: 2, EndX: 3, EndY: 4, StartAt: 100 * time.Millisecond, EndAt: 900 * time.Millisecond})
+	assert.Equal(t, `{\move(1,2,3,4,100,900)\an5}`, sa.SSAEffect)
+	sa.SetSSAPosition(&astisub.SSAPosition{X: 50, Y: 60})
+	assert.Equal(t, `{\pos(50,60)\move(1,2,3,4,100,900)\an5}`, sa.SSAEffect)
+
+	// Remove the position of the static item
+	s.Items[1].Lines[0].Items[0].InlineStyle.SetSSAPosition(nil)
+	assert.Equal(t, "", s.Items[1].Lines[0].Items[0].InlineStyle.SSAEffect)
+
+	// Write back
+	w := &bytes.Buffer{}
+	assert.NoError(t, s.WriteToSSA(w))
+	assert.Contains(t, w.String(), `,{\pos(50,60)\move(1,2,3,4,100,900)\an5}Follow {\i1}me`)
+	assert.Contains(t, w.String(), `,Static`)
+	assert.Contains(t, w.String(), `,{\move(0,0,10,0)}Full time`)
+}
