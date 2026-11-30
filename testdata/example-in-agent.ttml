@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:tts="http://www.w3.org/ns/ttml#styling"
+    xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+    xml:lang="en" ttp:frameRate="25" xmlns:ttp="http://www.w3.org/ns/ttml#parameter">
+    <head>
+        <metadata>
+            <ttm:title>Two speakers</ttm:title>
+            <ttm:agent xml:id="narrator" type="person">
+                <ttm:name type="full">Richard Burton</ttm:name>
+            </ttm:agent>
+            <ttm:agent xml:id="alice" type="character">
+                <ttm:name type="full">Alice Liddell</ttm:name>
+                <ttm:name type="alias">Alice</ttm:name>
+                <ttm:actor agent="narrator"/>
+            </ttm:agent>
+        </metadata>
+        <styling>
+            <style xml:id="whisper" tts:fontStyle="italic" tts:color="#336699"/>
+        </styling>
+    </head>
+    <body>
+        <div>
+            <p xml:id="cue_1" begin="00:00:01.000" end="00:00:03.000" ttm:agent="alice">
+                <span>Why, sometimes I've believed as many as </span>
+                <span style="whisper" ttm:agent="narrator">six impossible things</span>
+                <span> before breakfast.</span>
+            </p>
+            <p xml:id="cue_2" begin="00:00:04.000" end="00:00:06.000" ttm:agent="narrator">
+                She said nothing at all.
+            </p>
+        </div>
+    </body>
+</tt>

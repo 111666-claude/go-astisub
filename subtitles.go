@@ -106,6 +106,10 @@ func OpenFile(filename string) (*Subtitles, error) {
 
 // Subtitles represents an ordered list of items with formatting
 type Subtitles struct {
+	// Agents holds the voice role definitions of formats that support them
+	// (currently only TTML). It is keyed by agent ID. It is nil for formats
+	// that have no notion of agent, so their round-trip is unaffected.
+	Agents   map[string]*TTMLAgent
 	Items    []*Item
 	Metadata *Metadata
 	Regions  map[string]*Region
@@ -122,6 +126,9 @@ func NewSubtitles() *Subtitles {
 
 // Item represents a text to show between 2 time boundaries with formatting
 type Item struct {
+	// Agent is the voice role (TTML agent) the whole item is attributed to.
+	// It is nil when the item is not attributed to any agent.
+	Agent       *TTMLAgent
 	Comments    []string
 	Index       int
 	EndAt       time.Duration
@@ -139,6 +146,22 @@ func (i Item) String() string {
 		os = append(os, l.String())
 	}
 	return strings.Join(os, " - ")
+}
+
+// Merge merges the agents of i into s. Agents keeping the same ID are assumed
+// to describe the same role, so existing definitions win.
+func (s *Subtitles) mergeAgents(i *Subtitles) {
+	if len(i.Agents) == 0 {
+		return
+	}
+	if s.Agents == nil {
+		s.Agents = make(map[string]*TTMLAgent, len(i.Agents))
+	}
+	for id, agent := range i.Agents {
+		if _, ok := s.Agents[id]; !ok {
+			s.Agents[id] = agent
+		}
+	}
 }
 
 // Color represents a color
@@ -829,6 +852,43 @@ type Style struct {
 	Style       *Style
 }
 
+// TTML agent types, as allowed by the "type" attribute of a "ttm:agent"
+// element (TTML1 12.1.5).
+const (
+	TTMLAgentTypePerson       = "person"
+	TTMLAgentTypeCharacter    = "character"
+	TTMLAgentTypeGroup        = "group"
+	TTMLAgentTypeOrganization = "organization"
+	TTMLAgentTypeOther        = "other"
+)
+
+// TTML agent name types, as allowed by the "type" attribute of a "ttm:name"
+// element (TTML1 12.1.6).
+const (
+	TTMLAgentNameTypeFull   = "full"
+	TTMLAgentNameTypeFamily = "family"
+	TTMLAgentNameTypeGiven  = "given"
+	TTMLAgentNameTypeAlias  = "alias"
+	TTMLAgentNameTypeOther  = "other"
+)
+
+// TTMLAgent represents a voice role declared in a TTML head ("ttm:agent"
+// element) and referenced by items or line items through the "ttm:agent"
+// attribute.
+type TTMLAgent struct {
+	// Actor, when set, is the agent performing this character agent ("ttm:actor").
+	Actor *TTMLAgent
+	ID    string
+	Names []TTMLAgentName
+	Type  string
+}
+
+// TTMLAgentName represents a name of a TTML agent.
+type TTMLAgentName struct {
+	Type  string
+	Value string
+}
+
 // Line represents a set of formatted line items
 type Line struct {
 	Items     []LineItem
@@ -847,6 +907,11 @@ func (l Line) String() string {
 
 // LineItem represents a formatted line item
 type LineItem struct {
+	// Agent is the voice role (TTML agent) the line item is attributed to. A
+	// TTML span carrying its own agent can therefore switch speaker in the
+	// middle of a cue while keeping the text order. It is nil when the item
+	// inherits its cue's agent or is not attributed to any agent.
+	Agent       *TTMLAgent
 	InlineStyle *StyleAttributes
 	StartAt     time.Duration
 	Style       *Style
@@ -975,6 +1040,9 @@ func (s *Subtitles) Merge(i *Subtitles) {
 	// Append items
 	s.Items = append(s.Items, i.Items...)
 	s.Order()
+
+	// Add agents
+	s.mergeAgents(i)
 
 	// Add regions
 	for _, region := range i.Regions {

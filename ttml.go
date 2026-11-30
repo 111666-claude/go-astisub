@@ -45,6 +45,7 @@ type TTMLInBodyDiv struct {
 	XMLName   xml.Name         `xml:"div"`
 	Subtitles []TTMLInSubtitle `xml:"p"`
 
+	Agent  string `xml:"agent,attr,omitempty"`
 	Region string `xml:"region,attr,omitempty"`
 	Style  string `xml:"style,attr,omitempty"`
 	TTMLInStyleAttributes
@@ -53,6 +54,7 @@ type TTMLInBody struct {
 	XMLName xml.Name        `xml:"body"`
 	Divs    []TTMLInBodyDiv `xml:"div"`
 
+	Agent  string `xml:"agent,attr,omitempty"`
 	Region string `xml:"region,attr,omitempty"`
 	Style  string `xml:"style,attr,omitempty"`
 	TTMLInStyleAttributes
@@ -84,10 +86,135 @@ func (t TTMLIn) metadata() (m *Metadata) {
 	return
 }
 
+// agents returns the agents declared in the head metadata.
+// It returns a nil map when no agent is declared so that formats without agents
+// keep an empty (nil) Agents field.
+// Duplicate IDs, invalid types, empty names and invalid actor references are
+// reported as errors.
+func (t TTMLIn) agents() (o map[string]*TTMLAgent, err error) {
+	var in = t.Metadata.Agents
+	if len(in) == 0 {
+		return
+	}
+	o = make(map[string]*TTMLAgent, len(in))
+	for _, a := range in {
+		// Check ID
+		if a.ID == "" {
+			err = fmt.Errorf("astisub: agent has no ID")
+			return
+		}
+		if _, ok := o[a.ID]; ok {
+			err = fmt.Errorf("astisub: agent ID %s is used more than once", a.ID)
+			return
+		}
+
+		// Check type
+		if !ttmlAgentTypeValid(a.Type) {
+			err = fmt.Errorf("astisub: agent %s has invalid type %q", a.ID, a.Type)
+			return
+		}
+
+		// Add names
+		var agent = &TTMLAgent{ID: a.ID, Type: a.Type}
+		for _, n := range a.Names {
+			// A missing name type is tolerated since it is a common shorthand,
+			// but an explicit invalid one is rejected.
+			if n.Type != "" && !ttmlAgentNameTypeValid(n.Type) {
+				err = fmt.Errorf("astisub: agent %s has invalid name type %q", a.ID, n.Type)
+				return
+			}
+			if strings.TrimSpace(n.Value) == "" {
+				err = fmt.Errorf("astisub: agent %s has an empty %s name", a.ID, n.Type)
+				return
+			}
+			agent.Names = append(agent.Names, TTMLAgentName{Type: n.Type, Value: n.Value})
+		}
+		o[a.ID] = agent
+	}
+
+	// Resolve actors now that every agent exists so that forward references work
+	for _, a := range in {
+		if a.Actor == nil {
+			continue
+		}
+		if a.Actor.Agent == "" {
+			err = fmt.Errorf("astisub: agent %s has an actor without agent", a.ID)
+			return
+		}
+		if a.Actor.Agent == a.ID {
+			err = fmt.Errorf("astisub: agent %s references itself as actor", a.ID)
+			return
+		}
+		var actor, ok = o[a.Actor.Agent]
+		if !ok {
+			err = fmt.Errorf("astisub: actor %s requested by agent %s doesn't exist", a.Actor.Agent, a.ID)
+			return
+		}
+		o[a.ID].Actor = actor
+	}
+	return
+}
+
+// ttmlAgentTypeValid returns whether the input TTML agent type is valid
+func ttmlAgentTypeValid(t string) bool {
+	switch t {
+	case TTMLAgentTypePerson, TTMLAgentTypeCharacter, TTMLAgentTypeGroup, TTMLAgentTypeOrganization, TTMLAgentTypeOther:
+		return true
+	}
+	return false
+}
+
+// ttmlAgentNameTypeValid returns whether the input TTML agent name type is valid
+func ttmlAgentNameTypeValid(t string) bool {
+	switch t {
+	case TTMLAgentNameTypeFull, TTMLAgentNameTypeFamily, TTMLAgentNameTypeGiven, TTMLAgentNameTypeAlias, TTMLAgentNameTypeOther:
+		return true
+	}
+	return false
+}
+
+// ttmlAgentByID returns the agent identified by id. It fails explicitly when
+// the reference is dangling instead of silently dropping the attribution.
+// The value is an IDREFS, so surrounding whitespace is ignored; a value with
+// more than one ID is rejected rather than silently resolved to one of them.
+func ttmlAgentByID(agents map[string]*TTMLAgent, id, origin string) (*TTMLAgent, error) {
+	ids := strings.Fields(id)
+	if len(ids) > 1 {
+		return nil, fmt.Errorf("astisub: Agent reference %q requested by %s designates more than one agent", id, origin)
+	}
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("astisub: Agent reference requested by %s is empty", origin)
+	}
+	if a, ok := agents[ids[0]]; ok {
+		return a, nil
+	}
+	return nil, fmt.Errorf("astisub: Agent %s requested by %s doesn't exist", ids[0], origin)
+}
+
 // TTMLInMetadata represents an input TTML Metadata
 type TTMLInMetadata struct {
-	Copyright string `xml:"copyright"`
-	Title     string `xml:"title"`
+	Agents    []TTMLInAgent `xml:"agent"`
+	Copyright string        `xml:"copyright"`
+	Title     string        `xml:"title"`
+}
+
+// TTMLInAgent represents an input TTML agent
+type TTMLInAgent struct {
+	Actor *TTMLInActor `xml:"actor"`
+	ID    string       `xml:"id,attr"`
+	Names []TTMLInName `xml:"name"`
+	Type  string       `xml:"type,attr"`
+}
+
+// TTMLInActor represents an input TTML actor
+type TTMLInActor struct {
+	Agent string `xml:"agent,attr"`
+}
+
+// TTMLInName represents an input TTML agent name
+type TTMLInName struct {
+	Type  string `xml:"type,attr"`
+	Value string `xml:",chardata"`
 }
 
 // TTMLInStyleAttributes represents input TTML style attributes
@@ -176,6 +303,7 @@ type TTMLInStyle struct {
 
 // TTMLInSubtitle represents an input TTML subtitle
 type TTMLInSubtitle struct {
+	Agent string          `xml:"agent,attr,omitempty"`
 	Begin *TTMLInDuration `xml:"begin,attr,omitempty"`
 	End   *TTMLInDuration `xml:"end,attr,omitempty"`
 	ID    string          `xml:"id,attr,omitempty"`
@@ -260,6 +388,7 @@ func newTTMLXmlDecoder(s string) *xml.Decoder {
 
 // TTMLInItem represents an input TTML item
 type TTMLInItem struct {
+	Agent string `xml:"agent,attr,omitempty"`
 	Style string `xml:"style,attr,omitempty"`
 	Text  string `xml:",chardata"`
 	TTMLInStyleAttributes
@@ -369,6 +498,12 @@ func ReadFromTTML(i io.Reader) (o *Subtitles, err error) {
 	// Add metadata
 	o.Metadata = ttml.metadata()
 
+	// Add agents
+	if o.Agents, err = ttml.agents(); err != nil {
+		err = fmt.Errorf("astisub: parsing agents failed: %w", err)
+		return
+	}
+
 	// Loop through styles
 	var parentStyles = make(map[string]*Style)
 	for _, ts := range ttml.Styles {
@@ -447,6 +582,21 @@ func ReadFromTTML(i io.Reader) (o *Subtitles, err error) {
 				StartAt:     ts.Begin.duration(),
 			}
 
+			// Add agent. The cue's own agent overrides the div's, which
+			// overrides the body's.
+			var agentID = ts.Agent
+			if agentID == "" {
+				agentID = div.Agent
+			}
+			if agentID == "" {
+				agentID = ttml.Body.Agent
+			}
+			if agentID != "" {
+				if s.Agent, err = ttmlAgentByID(o.Agents, agentID, fmt.Sprintf("subtitle between %s and %s", s.StartAt, s.EndAt)); err != nil {
+					return
+				}
+			}
+
 			// Add region
 			if len(ts.Region) > 0 {
 				if _, ok := o.Regions[ts.Region]; !ok {
@@ -504,6 +654,13 @@ func ReadFromTTML(i io.Reader) (o *Subtitles, err error) {
 						Text:        li,
 					}
 
+					// Add agent
+					if len(tt.Agent) > 0 {
+						if t.Agent, err = ttmlAgentByID(o.Agents, tt.Agent, fmt.Sprintf("item with text %s", tt.Text)); err != nil {
+							return
+						}
+					}
+
 					// Add style
 					if len(tt.Style) > 0 {
 						if _, ok := o.Styles[tt.Style]; !ok {
@@ -542,8 +699,28 @@ type TTMLOut struct {
 
 // TTMLOutMetadata represents an output TTML Metadata
 type TTMLOutMetadata struct {
-	Copyright string `xml:"ttm:copyright,omitempty"`
-	Title     string `xml:"ttm:title,omitempty"`
+	Agents    []TTMLOutAgent `xml:"ttm:agent,omitempty"`
+	Copyright string         `xml:"ttm:copyright,omitempty"`
+	Title     string         `xml:"ttm:title,omitempty"`
+}
+
+// TTMLOutAgent represents an output TTML agent
+type TTMLOutAgent struct {
+	ID    string             `xml:"xml:id,attr"`
+	Type  string             `xml:"type,attr"`
+	Names []TTMLOutAgentName `xml:"ttm:name,omitempty"` //!\\ Order is important! Keep Names above Actor
+	Actor *TTMLOutActor      `xml:"ttm:actor,omitempty"`
+}
+
+// TTMLOutAgentName represents an output TTML agent name
+type TTMLOutAgentName struct {
+	Type  string `xml:"type,attr"`
+	Value string `xml:",chardata"`
+}
+
+// TTMLOutActor represents an output TTML actor
+type TTMLOutActor struct {
+	Agent string `xml:"agent,attr"`
 }
 
 // TTMLOutStyleAttributes represents output TTML style attributes
@@ -637,6 +814,7 @@ type TTMLOutStyle struct {
 
 // TTMLOutSubtitle represents an output TTML subtitle
 type TTMLOutSubtitle struct {
+	Agent  string          `xml:"ttm:agent,attr,omitempty"`
 	Begin  TTMLOutDuration `xml:"begin,attr"`
 	End    TTMLOutDuration `xml:"end,attr"`
 	ID     string          `xml:"id,attr,omitempty"`
@@ -648,6 +826,7 @@ type TTMLOutSubtitle struct {
 
 // TTMLOutItem represents an output TTML Item
 type TTMLOutItem struct {
+	Agent string `xml:"ttm:agent,attr,omitempty"`
 	Style string `xml:"style,attr,omitempty"`
 	Text  string `xml:",chardata"`
 	TTMLOutStyleAttributes
@@ -701,11 +880,37 @@ func (s Subtitles) WriteToTTML(o io.Writer, opts ...WriteToTTMLOption) (err erro
 		if v, ok := ttmlLanguageMapping.GetInverse(s.Metadata.Language); ok {
 			ttml.Lang = v.(string)
 		}
-		if len(s.Metadata.TTMLCopyright) > 0 || len(s.Metadata.Title) > 0 {
-			ttml.Metadata = &TTMLOutMetadata{
-				Copyright: s.Metadata.TTMLCopyright,
-				Title:     s.Metadata.Title,
-			}
+	}
+
+	// Add agents
+	var agentIDs []string
+	for id := range s.Agents {
+		agentIDs = append(agentIDs, id)
+	}
+	sort.Strings(agentIDs)
+	var agents []TTMLOutAgent
+	for _, id := range agentIDs {
+		var a = s.Agents[id]
+		if a == nil {
+			continue
+		}
+		var ttmlAgent = TTMLOutAgent{ID: a.ID, Type: a.Type}
+		for _, n := range a.Names {
+			ttmlAgent.Names = append(ttmlAgent.Names, TTMLOutAgentName{Type: n.Type, Value: n.Value})
+		}
+		if a.Actor != nil {
+			ttmlAgent.Actor = &TTMLOutActor{Agent: a.Actor.ID}
+		}
+		agents = append(agents, ttmlAgent)
+	}
+
+	// Add metadata container. It is written when it holds anything, agents
+	// included, so agent-only documents keep their head metadata.
+	if s.Metadata != nil && (len(s.Metadata.TTMLCopyright) > 0 || len(s.Metadata.Title) > 0) || len(agents) > 0 {
+		ttml.Metadata = &TTMLOutMetadata{Agents: agents}
+		if s.Metadata != nil {
+			ttml.Metadata.Copyright = s.Metadata.TTMLCopyright
+			ttml.Metadata.Title = s.Metadata.Title
 		}
 	}
 
@@ -762,6 +967,11 @@ func (s Subtitles) WriteToTTML(o io.Writer, opts ...WriteToTTMLOption) (err erro
 			ttmlSubtitle.Style = item.Style.ID
 		}
 
+		// Add agent
+		if item.Agent != nil {
+			ttmlSubtitle.Agent = item.Agent.ID
+		}
+
 		// Add lines
 		for _, line := range item.Lines {
 			// Loop through line items
@@ -776,6 +986,11 @@ func (s Subtitles) WriteToTTML(o io.Writer, opts ...WriteToTTMLOption) (err erro
 				// Add style
 				if lineItem.Style != nil {
 					ttmlItem.Style = lineItem.Style.ID
+				}
+
+				// Add agent
+				if lineItem.Agent != nil {
+					ttmlItem.Agent = lineItem.Agent.ID
 				}
 
 				// Add ttml item
