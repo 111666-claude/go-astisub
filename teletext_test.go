@@ -29,7 +29,7 @@ func TestTeletextPageParse(t *testing.T) {
 	}
 	s := Subtitles{}
 	d := newTeletextCharacterDecoder()
-	d.updateCharset(astikit.UInt8Ptr(0), false)
+	d.updateCharset(astikit.UInt8Ptr(0), nil)
 	p.parse(&s, d, time.Unix(5, 0))
 	assert.Equal(t, []*Item{{
 		EndAt: 10 * time.Second,
@@ -71,7 +71,7 @@ func TestParseTeletextRow(t *testing.T) {
 	b = append(b, []byte("end")...)
 	i := Item{}
 	d := newTeletextCharacterDecoder()
-	d.updateCharset(astikit.UInt8Ptr(0), false)
+	d.updateCharset(astikit.UInt8Ptr(0), nil)
 	parseTeletextRow(&i, d, nil, b)
 	assert.Equal(t, 1, len(i.Lines))
 	assert.Equal(t, []LineItem{

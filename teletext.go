@@ -305,6 +305,12 @@ func (b *teletextPageBuffer) parsePacket(i []byte, magazineNumber, packetNumber 
 	} else if b.receiving && magazineNumber == b.magazineNumber && (packetNumber >= 1 && packetNumber <= 25) {
 		b.parsePacketData(i, packetNumber)
 	} else {
+		// The designation code is the first byte of the payload; a truncated
+		// packet carries nothing usable and must not index out of bounds.
+		if len(i) == 0 {
+			return
+		}
+
 		// Designation code
 		designationCode, ok := astikit.ByteHamming84Decode(i[0])
 		if !ok {
@@ -314,9 +320,12 @@ func (b *teletextPageBuffer) parsePacket(i []byte, magazineNumber, packetNumber 
 		// Parse packet
 		if b.receiving && magazineNumber == b.magazineNumber && packetNumber == 26 {
 			// TODO Implement
-		} else if b.receiving && magazineNumber == b.magazineNumber && packetNumber == 28 {
-			b.parsePacket28And29(i[1:], packetNumber, designationCode)
-		} else if magazineNumber == b.magazineNumber && packetNumber == 29 {
+		} else if magazineNumber == b.magazineNumber && (packetNumber == 28 || packetNumber == 29) {
+			// A page-related packet X/28 only applies to the page being received,
+			// while a magazine-related packet M/29 may be transmitted at any time.
+			if packetNumber == 28 && !b.receiving {
+				return
+			}
 			b.parsePacket28And29(i[1:], packetNumber, designationCode)
 		} else if magazineNumber == 8 && packetNumber == 30 {
 			b.parsePacket30(i, designationCode)
@@ -411,28 +420,52 @@ func (b *teletextPageBuffer) parsePacketData(i []byte, packetNumber uint8) {
 	}
 }
 
-// TODO Add tests
+// parsePacket28And29 parses the character set designation carried by the
+// first triplet of a packet X/28 (page-related) or M/29 (magazine-related).
+// The 39 triplet bytes are Hamming 24/18 coded as defined in ETS 300 706
+// subclauses 9.4.2 and 9.5.1.
 func (b *teletextPageBuffer) parsePacket28And29(i []byte, packetNumber, designationCode uint8) {
-	// Invalid designation code
+	// Only designation codes 0 and 4 carry the Format 1 character set
+	// designation triplet; the other values use different layouts.
 	if designationCode != 0 && designationCode != 4 {
 		return
 	}
 
-	// Triplet 1
-	// TODO triplet1 should be the results of hamming 24/18 decoding
-	triplet1 := uint32(i[2])<<16 | uint32(i[1])<<8 | uint32(i[0])
-
-	// We only process x/28 format 1
-	if packetNumber == 28 && triplet1&0xf > 0 {
+	// The first Hamming 24/18 triplet needs three bytes. A truncated packet
+	// cannot be decoded and must not alter the current character set.
+	if len(i) < 3 {
 		return
 	}
 
-	// Update character decoder
-	if packetNumber == 28 {
-		b.cd.setTripletX28(triplet1)
-	} else {
-		b.cd.setTripletM29(triplet1)
+	// Decode the triplet, correcting a single bit error and rejecting
+	// uncorrectable ones so the last valid character set is preserved.
+	triplet1, ok := teletextHamming2418Decode([3]byte{i[0], i[1], i[2]})
+	if !ok {
+		return
 	}
+
+	if packetNumber == 28 {
+		// Triplet 1 bits 1-4 are the Page Function. Only Format 1 with a
+		// basic Level 1 Teletext page (function 0) carries the default
+		// G0/G2 character set designation in bits 8-14.
+		if triplet1&0xf != 0 {
+			return
+		}
+
+		// The designation applies to the page being received only.
+		if b.currentPage == nil {
+			return
+		}
+		b.currentPage.tripletX28 = astikit.UInt32Ptr(triplet1)
+		return
+	}
+
+	// M/29: triplet 1 bits 1-7 are the Packet Function, only value 0 uses
+	// the same coding as an X/28/0 Format 1 packet.
+	if triplet1&0x7f != 0 {
+		return
+	}
+	b.cd.setTripletM29(triplet1)
 }
 
 // TODO Add tests
@@ -459,27 +492,21 @@ type teletextCharacterDecoder struct {
 	c                   teletextCharset
 	lastPageCharsetCode *uint8
 	tripletM29          *uint32
-	tripletX28          *uint32
 }
 
 func newTeletextCharacterDecoder() *teletextCharacterDecoder {
-	return &teletextCharacterDecoder{}
+	return &teletextCharacterDecoder{c: *teletextCharsetG0Latin}
 }
 
-// TODO Add tests
+// setTripletM29 stores the character set designation decoded from a packet
+// M/29, which applies to every page of the magazine unless overridden by a
+// page-related packet X/28. Only a successfully decoded triplet reaches this
+// method, so the previous value can never be corrupted by a bad packet.
 func (d *teletextCharacterDecoder) setTripletM29(i uint32) {
-	if *d.tripletM29 != i {
-		d.tripletM29 = astikit.UInt32Ptr(i)
-		d.updateCharset(d.lastPageCharsetCode, true)
+	if d.tripletM29 != nil && *d.tripletM29 == i {
+		return
 	}
-}
-
-// TODO Add tests
-func (d *teletextCharacterDecoder) setTripletX28(i uint32) {
-	if *d.tripletX28 != i {
-		d.tripletX28 = astikit.UInt32Ptr(i)
-		d.updateCharset(d.lastPageCharsetCode, true)
-	}
+	d.tripletM29 = astikit.UInt32Ptr(i)
 }
 
 // TODO Add tests
@@ -490,18 +517,16 @@ func (d *teletextCharacterDecoder) decode(i byte) []byte {
 	return d.c[i-0x20]
 }
 
-// TODO Add tests
-func (d *teletextCharacterDecoder) updateCharset(pageCharsetCode *uint8, force bool) {
-	// Charset is up to date
-	if d.lastPageCharsetCode != nil && *pageCharsetCode == *d.lastPageCharsetCode && !force {
-		return
-	}
+// updateCharset rebuilds the active G0 character set. The page-related X/28
+// designation takes precedence over the magazine-related M/29 designation,
+// matching ETS 300 706 subclauses 9.5.1 and 10.4.
+func (d *teletextCharacterDecoder) updateCharset(pageCharsetCode *uint8, pageTripletX28 *uint32) {
 	d.lastPageCharsetCode = pageCharsetCode
 
-	// Get triplet
+	// A page-related packet X/28 overrides the magazine-related packet M/29
 	var triplet uint32
-	if d.tripletX28 != nil {
-		triplet = *d.tripletX28
+	if pageTripletX28 != nil {
+		triplet = *pageTripletX28
 	} else if d.tripletM29 != nil {
 		triplet = *d.tripletM29
 	}
@@ -509,7 +534,11 @@ func (d *teletextCharacterDecoder) updateCharset(pageCharsetCode *uint8, force b
 	// Get charsets
 	d.c = *teletextCharsetG0Latin
 	var nationalOptionSubset *teletextNationalSubset
-	if v1, ok := teletextCharsets[uint8((triplet&0x3f80)>>10)]; ok {
+	// The triplet holds the 18 decoded Hamming 24/18 data bits. Per ETS 300
+	// 706 table 4, triplet 1 bits 8 to 14 (D8..D14, i.e. uint32 bits 7..13)
+	// carry the 7-bit default G0/G2 character set designation.
+	charsetDesignation := uint8((triplet >> 7) & 0x7f)
+	if v1, ok := teletextCharsets[charsetDesignation]; ok {
 		if v2, ok := v1[*pageCharsetCode]; ok {
 			d.c = *v2.g0
 			nationalOptionSubset = v2.national
@@ -530,6 +559,11 @@ type teletextPage struct {
 	end         time.Time
 	rows        []int
 	start       time.Time
+	// tripletX28 holds the decoded character set designation from the
+	// page-related packet X/28/0 or X/28/4. It stays nil when the page does
+	// not carry such a packet, in which case the magazine-level M/29
+	// designation is used.
+	tripletX28 *uint32
 }
 
 func newTeletextPage(charsetCode uint8, start time.Time) *teletextPage {
@@ -542,7 +576,7 @@ func newTeletextPage(charsetCode uint8, start time.Time) *teletextPage {
 
 func (p *teletextPage) parse(s *Subtitles, d *teletextCharacterDecoder, firstTime time.Time) {
 	// Update charset
-	d.updateCharset(astikit.UInt8Ptr(p.charsetCode), false)
+	d.updateCharset(astikit.UInt8Ptr(p.charsetCode), p.tripletX28)
 
 	// No data
 	if len(p.data) == 0 {
